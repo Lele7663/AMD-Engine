@@ -3,7 +3,7 @@
 //! * `POST /v1/chat/completions` — streaming (SSE) and non-streaming; `reasoning_content` apart from
 //!   `content`; `timings` as llama-server reports them (`bench-endpoint` reads those).
 //! * `GET /v1/models`, `GET /health`, `GET /metrics` (Prometheus text)
-//! * `POST /tokenize`, `POST /detokenize`, `POST /apply-template`
+//! * `POST /unload`, `POST /tokenize`, `POST /detokenize`, `POST /apply-template`
 //!
 //! A request is rendered and tokenized here, then queued for the GPU thread ([`crate::worker::Job`]).
 //! Dropping the connection cancels it.
@@ -203,6 +203,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/tokenize", post(tokenize))
         .route("/detokenize", post(detokenize))
         .route("/apply-template", post(apply_template))
+        .route("/unload", post(unload))
         .route_layer(axum::middleware::from_fn_with_state(
             Arc::new(tokio::sync::Semaphore::new(MAX_PENDING)),
             admit,
@@ -211,7 +212,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/models", get(models))
         .route("/models", get(models))
         .route("/health", get(health))
-        .route("/unload", post(unload))
         // llama-swap's preload asks for "/" after /health; it only starts the process, the first
         // chat request loads the model
         .route("/", get(health))
@@ -318,11 +318,19 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     }))
 }
 
-/// Frees the card without stopping the process: the worker unloads after the request in flight and
-/// the next chat reloads lazily (about 10 s for Qwen4).
-async fn unload(State(app): State<Arc<App>>) -> Json<Value> {
-    let _ = app.jobs.send(Command::Unload);
-    Json(json!({"ok": true}))
+/// Wait for the worker to finish earlier requests and release the model. The next chat reloads it.
+async fn unload(
+    State(app): State<Arc<App>>,
+    Extension(slot): Extension<Admission>,
+) -> Result<Json<Value>, ApiError> {
+    let (done, released) = tokio::sync::oneshot::channel();
+    app.jobs
+        .send(Command::Unload { done, _slot: slot })
+        .map_err(|_| Failure::Unavailable("the engine thread is gone".into()))?;
+    released
+        .await
+        .map_err(|_| Failure::Unavailable("the engine did not confirm unload".into()))?;
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn tokenize(State(app): State<Arc<App>>, body: Bytes) -> Result<Json<Value>, ApiError> {

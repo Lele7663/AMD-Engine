@@ -172,20 +172,14 @@ pub struct Job {
     pub queued: std::time::Instant,
 }
 
-/// What the worker thread does with the next thing off the channel.
+/// Requests to the GPU worker, handled in channel order.
 pub enum Command {
     /// Generate for one chat request.
     Gen(Job),
     /// Free the card without stopping the process; the next chat reloads lazily.
-    Unload,
-}
-
-impl Command {
-    /// The wrapped job, if this is a generation command.
-    pub fn as_gen(&self) -> Option<&Job> {
-        match self {
-            Command::Gen(j) => Some(j),
-            Command::Unload => None,
-        }
-    }
+    Unload {
+        done: tokio::sync::oneshot::Sender<()>,
+        // Keep the command bounded even if the client disconnects before the worker gets to it.
+        _slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+    },
 }

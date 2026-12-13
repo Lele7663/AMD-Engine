@@ -102,15 +102,18 @@ fn rig_with(
     let (a, s) = (app.clone(), script.clone());
     std::thread::spawn(move || {
         while let Ok(cmd) = rx.recv() {
-            let Command::Gen(Job {
+            let Job {
                 req,
                 mut sink,
                 cancel,
                 ..
-            }) = cmd
-            else {
-                s.lock().unwrap().unloads += 1;
-                continue;
+            } = match cmd {
+                Command::Gen(j) => j,
+                Command::Unload { done, .. } => {
+                    s.lock().unwrap().unloads += 1;
+                    let _ = done.send(());
+                    continue;
+                }
             };
             let (mut toks, pace, fail, round) = {
                 let mut s = s.lock().unwrap();
@@ -647,6 +650,43 @@ async fn unload_route() {
     let (s, v) = chat(&r, json!({"messages": user("hi")})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(r.script.lock().unwrap().unloads, 1);
+}
+
+/// The HTTP success response must wait for the worker to release the model.
+#[tokio::test]
+async fn unload_waits_for_worker_and_reports_worker_loss() {
+    let Some(w) = weights() else { return };
+    let (tx, rx) = std::sync::mpsc::channel::<Command>();
+    let app = App::new(&w.model, 4096, tx, Arc::new(AtomicBool::new(true))).unwrap();
+    let service = router(Arc::new(app));
+    let post = || {
+        service
+            .clone()
+            .oneshot(Request::post("/unload").body(Body::empty()).unwrap())
+    };
+    for success in [true, false] {
+        let mut request = Box::pin(post());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        let Command::Unload { done, .. } = rx.try_recv().unwrap() else {
+            panic!("expected an unload command");
+        };
+        if success {
+            done.send(()).unwrap();
+            assert_eq!(request.await.unwrap().status(), StatusCode::OK);
+        } else {
+            drop(done);
+            assert_eq!(
+                request.await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
+    drop(rx);
+    assert_eq!(
+        post().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 #[tokio::test]
@@ -1699,7 +1739,7 @@ async fn admission_survives_stream_headers_and_disconnect() {
         assert_eq!(response.status(), StatusCode::OK);
         drop(response);
     }
-    for path in ["/v1/messages", "/chat/completions", "/tokenize"] {
+    for path in ["/v1/messages", "/chat/completions", "/tokenize", "/unload"] {
         assert_eq!(
             post(path).await.unwrap().status(),
             StatusCode::SERVICE_UNAVAILABLE
@@ -1711,6 +1751,11 @@ async fn admission_survives_stream_headers_and_disconnect() {
         .await
         .unwrap();
     assert_eq!(health.status(), StatusCode::OK);
+    let body = health.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["pending"],
+        8
+    );
     let first = rx.try_recv().unwrap();
     let Command::Gen(first) = first else {
         panic!("expected a generation job");

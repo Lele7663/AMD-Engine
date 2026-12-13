@@ -57,10 +57,13 @@ pub fn run(
         };
         // Even a preloaded worker can hold a queued job behind a running
         // generation when that generation fails. Preserve the actual error.
-        if let Err(e) = &result
-            && let Some(Command::Gen(j)) = next
-        {
-            j.sink.finish(Err(e.clone()));
+        match (next, &result) {
+            (Some(Command::Gen(j)), Err(e)) => j.sink.finish(Err(e.clone())),
+            // The session has dropped its GPU resources and the health flag is clear.
+            (Some(Command::Unload { done, .. }), Ok(())) => {
+                let _ = done.send(());
+            }
+            _ => {}
         }
         result
     };
@@ -79,7 +82,10 @@ pub fn run(
     while let Ok(cmd) = rx.recv() {
         let job = match cmd {
             // the card is already free — an unload landed between sessions
-            Command::Unload => continue,
+            Command::Unload { done, .. } => {
+                let _ = done.send(());
+                continue;
+            }
             Command::Gen(job) => job,
         };
         if let Some(why) = &broken {
