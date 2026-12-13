@@ -92,9 +92,11 @@ the upper target is enforced. The tower capacity and the per-request limit of
 ### Comparing context sizes
 
 The startup log shows the configured context, the effective KV format, and the
-context and GPU capacity of each sequence. For example, use `--kv q8 --seqs 1`
-with both `--ctx 98304` and `--ctx 131072` for the same prompt. Keep the
-prefill chunk size and cache reuse fixed as well.
+context and GPU capacity of each sequence. `/v1/models` reports the same under
+`meta.engine.ctx` (the `--ctx` value) and `meta.engine.seq_ctx` (one sequence's
+context). For example, use `--kv q8 --seqs 1` with both `--ctx 98304` and
+`--ctx 131072` for the same prompt. Keep the prefill chunk size and cache reuse
+fixed as well.
 
 At `--ctx 262144 --kv q8` one sequence gets a 106,496-token GPU ring by
 default. Two sequences get 41,984 each. With spare VRAM, adding
