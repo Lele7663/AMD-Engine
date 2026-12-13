@@ -17,7 +17,7 @@
 //! delta that starts with everything received so far for a cumulative snapshot and cuts it.
 
 use crate::text::{CallPart, Delta, TextStream, ToolCall, ToolTypes};
-use crate::worker::{Failure, GenRequest, GenStats, ImageInput, Job, Sampling, Sink};
+use crate::worker::{Command, Failure, GenRequest, GenStats, ImageInput, Job, Sampling, Sink};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
@@ -96,7 +96,7 @@ pub struct App {
     pub defaults: SamplingOverrides,
     /// Tokens whose text is no part of an answer (control tokens other than the thinking / tool tags).
     hidden: Vec<bool>,
-    jobs: Sender<Job>,
+    jobs: Sender<Command>,
     /// The model sits in VRAM.
     pub loaded: Arc<AtomicBool>,
     /// A streaming request waits this long for the engine's first event (so a refused load is an HTTP
@@ -131,7 +131,7 @@ impl App {
     pub fn new(
         m: &model::gguf::Model,
         ctx: usize,
-        jobs: Sender<Job>,
+        jobs: Sender<Command>,
         loaded: Arc<AtomicBool>,
     ) -> Result<App, String> {
         let tok = Tokenizer::from_gguf(m)?;
@@ -211,6 +211,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/models", get(models))
         .route("/models", get(models))
         .route("/health", get(health))
+        .route("/unload", post(unload))
         // llama-swap's preload asks for "/" after /health; it only starts the process, the first
         // chat request loads the model
         .route("/", get(health))
@@ -310,7 +311,18 @@ async fn slots(State(app): State<Arc<App>>) -> Json<Value> {
 
 /// Always 200 once the server listens: the model is loaded by the first request.
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(json!({"status": "ok", "loaded": app.loaded.load(Ordering::Relaxed)}))
+    Json(json!({
+        "status": "ok",
+        "loaded": app.loaded.load(Ordering::Relaxed),
+        "pending": app.metrics.pending.load(Ordering::Relaxed),
+    }))
+}
+
+/// Frees the card without stopping the process: the worker unloads after the request in flight and
+/// the next chat reloads lazily (about 10 s for Qwen4).
+async fn unload(State(app): State<Arc<App>>) -> Json<Value> {
+    let _ = app.jobs.send(Command::Unload);
+    Json(json!({"ok": true}))
 }
 
 async fn tokenize(State(app): State<Arc<App>>, body: Bytes) -> Result<Json<Value>, ApiError> {

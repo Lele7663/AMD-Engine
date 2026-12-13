@@ -171,3 +171,21 @@ pub struct Job {
     /// When the HTTP layer put the job into the channel ([`GenStats::queue_s`]).
     pub queued: std::time::Instant,
 }
+
+/// What the worker thread does with the next thing off the channel.
+pub enum Command {
+    /// Generate for one chat request.
+    Gen(Job),
+    /// Free the card without stopping the process; the next chat reloads lazily.
+    Unload,
+}
+
+impl Command {
+    /// The wrapped job, if this is a generation command.
+    pub fn as_gen(&self) -> Option<&Job> {
+        match self {
+            Command::Gen(j) => Some(j),
+            Command::Unload => None,
+        }
+    }
+}
